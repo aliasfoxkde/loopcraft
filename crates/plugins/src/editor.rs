@@ -43,12 +43,40 @@ mod win32 {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// A window's user data is a `LONG_PTR`, which is 32 bits wide on a 32-bit target and 64 on a
+    /// 64-bit one, and windows-sys types the argument to match. The pointer therefore travels
+    /// through the target's own width, or the 32-bit build does not compile.
+    #[cfg(target_pointer_width = "64")]
+    fn set_userdata(hwnd: HWND, ptr: *const AtomicBool) {
+        // SAFETY: our own window.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize) };
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    fn set_userdata(hwnd: HWND, ptr: *const AtomicBool) {
+        // SAFETY: our own window.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as u32 as i32) };
+    }
+
+    /// The window's user data again, as the pointer it was set to.
+    #[cfg(target_pointer_width = "64")]
+    fn get_userdata(hwnd: HWND) -> *const AtomicBool {
+        // SAFETY: our own window; its user data is the `closed` flag, alive as long as the window.
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize as *const AtomicBool }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    fn get_userdata(hwnd: HWND) -> *const AtomicBool {
+        // SAFETY: our own window; its user data is the `closed` flag, alive as long as the window.
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32 as usize as *const AtomicBool }
+    }
+
     unsafe extern "system" fn proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         if message == WM_CLOSE {
             // Hidden now and taken down on the next idle, after the plugin's editor in it.
             // SAFETY: the window's user data is its `closed` flag, alive as long as the window.
             unsafe {
-                let closed = GetWindowLongPtrW(window, GWLP_USERDATA) as *const AtomicBool;
+                let closed = get_userdata(window);
                 if let Some(closed) = closed.as_ref() {
                     closed.store(true, Ordering::Release);
                 }
@@ -104,7 +132,7 @@ mod win32 {
                 if hwnd.is_null() {
                     return Err("Windows would not make a window for the editor".into());
                 }
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *closed) as isize);
+                set_userdata(hwnd, &raw const *closed);
                 Ok(Window { hwnd, closed, style })
             }
         }

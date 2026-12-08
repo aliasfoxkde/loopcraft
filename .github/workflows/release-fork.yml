@@ -192,7 +192,8 @@ jobs:
       - name: Install flatpak
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          # appstream-compose runs inside the flatpak build and is not part of the builder image.
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder appstream
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
       - name: Build the Flatpak bundle
         run: packaging/linux/flatpak-bundle.sh --no-test
