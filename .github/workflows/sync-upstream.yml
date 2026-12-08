@@ -151,11 +151,13 @@ jobs:
         if: steps.merge.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          # The release pipeline runs on the release branch, and it publishes the release itself
-          # (publish: true in release.yml) once every build job is green.
-          git push origin HEAD:refs/heads/release
-          gh workflow run release.yml --ref release
-          echo "release.yml dispatched on $(git rev-parse --short HEAD)"
+          # The release pipeline runs on its own branch and publishes the release once the build
+          # jobs are done. The canonical pipeline (release.yml) needs the signing secrets of the
+          # canonical organisation, which this fork has no access to, so the fork-local one
+          # (release-fork.yml) builds the same artifacts, unsigned.
+          git push origin HEAD:refs/heads/release-unsigned
+          gh workflow run release-fork.yml --ref release-unsigned
+          echo "release-fork.yml dispatched on $(git rev-parse --short HEAD)"
       - name: Report
         if: always()
         run: |
