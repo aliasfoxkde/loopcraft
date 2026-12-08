@@ -1,5 +1,6 @@
 # Release (fork-local): builds the installers for every platform from this repository's own
-# packaging scripts. The artifacts are published by release-publish.yml, a separate workflow.
+# packaging scripts. The macOS installer is built by release-macos.yml and the artifacts are
+# published by release-publish.yml, both separate workflows.
 #
 # Why this exists next to release.yml: the canonical pipeline
 # (storytold/craft-common-actions/.github/workflows/release.yml) refuses to build on the release
@@ -43,42 +44,6 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  macos:
-    name: macOS universal
-    runs-on: macos-15
-    timeout-minutes: 300
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: rust
-        uses: storytold/craft-common-actions/actions/rust-channel@main
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
-        with:
-          toolchain: ${{ steps.rust.outputs.toolchain }}
-          targets: ${{ steps.rust.outputs.targets }}
-          components: ${{ steps.rust.outputs.components }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: release-fork-macos-universal
-      - name: Apply version override
-        if: inputs.version != ''
-        run: cargo xtask version set "${{ inputs.version }}"
-      - name: Build and package
-        # No signing secret: package.sh signs ad-hoc and says so in the log.
-        run: packaging/macos/package.sh --arch universal
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-macos
-          path: dist/release/*
-          if-no-files-found: error
-
   windows:
     name: Windows ${{ matrix.arch }}
     timeout-minutes: 180

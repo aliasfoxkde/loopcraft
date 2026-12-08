@@ -1,25 +1,22 @@
-# Publish the release: collect the artifacts of a build run, write the checksum file and put
+# Publish the release: collect the artifacts of the build runs, write the checksum file and put
 # them on the GitHub Release.
 #
 # This is a separate workflow on purpose. The macOS runner pool is scarce, so a build job now and
 # then never gets a runner and the run ends without the macOS installer. Publishing in its own
-# workflow means the artifacts of a run that is already finished can be published (or republished)
-# without building anything again: run the build, then run this with the build's run id.
+# workflow means the artifacts of runs that are already finished can be published (or republished)
+# without building anything again: run the build, run the macOS build, then run this with their
+# run ids.
 #
 # Inputs:
-#   run_id  — the build run to publish (empty: the latest finished release build)
-#   version — the version to tag (empty: the version of the commit the build ran from)
+#   run_ids — the build runs to publish, comma-separated (empty: the latest finished release
+#             build and the latest finished macOS build)
 name: Publish the release
 
 on:
   workflow_dispatch:
     inputs:
-      run_id:
-        description: "The build run to publish (empty: the latest finished release build)"
-        type: string
-        default: ""
-      version:
-        description: "Version override (empty: the version of the build's commit)"
+      run_ids:
+        description: "The build runs to publish, comma-separated (empty: the latest finished ones)"
         type: string
         default: ""
 
@@ -35,56 +32,75 @@ jobs:
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
-      - name: Find the build run
+      - name: Find the build runs
         id: build
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_RUN_IDS: ${{ inputs.run_ids }}
         run: |
           set -euo pipefail
-          if [ -n "$INPUT_RUN_ID" ]; then
-            run_id="$INPUT_RUN_ID"
+          if [ -n "$INPUT_RUN_IDS" ]; then
+            runs="$INPUT_RUN_IDS"
           else
-            run_id="$(gh run list --workflow release-fork.yml --limit 1 \
+            fork_run="$(gh run list --workflow release-fork.yml --limit 1 \
               --json databaseId,status --jq '[.[] | select(.status == "completed")] | first | .databaseId // empty')"
+            mac_run="$(gh run list --workflow release-macos.yml --limit 1 \
+              --json databaseId,status --jq '[.[] | select(.status == "completed")] | first | .databaseId // empty')"
+            runs="$fork_run"
+            [ -n "$mac_run" ] && runs="$runs,$mac_run"
           fi
-          if [ -z "$run_id" ]; then
+          if [ -z "$runs" ]; then
             echo "error: no finished release build run to publish" >&2
             exit 1
           fi
-          sha="$(gh api "repos/$REPO/actions/runs/$run_id" --jq .head_sha)"
-          echo "run_id=$run_id" >>"$GITHUB_OUTPUT"
+          # Every run has to be the same commit: the release tag names it, and the assets have to
+          # be the ones built from it.
+          sha=""
+          for run_id in ${runs//,/ }; do
+            run_sha="$(gh api "repos/$REPO/actions/runs/$run_id" --jq .head_sha)"
+            if [ -z "$sha" ]; then
+              sha="$run_sha"
+            elif [ "$sha" != "$run_sha" ]; then
+              echo "error: run $run_id is at $run_sha, but the other run is at $sha" >&2
+              echo "The assets would not match the tag: publish the runs of one commit." >&2
+              exit 1
+            fi
+            echo "run $run_id: $run_sha"
+          done
+          echo "run_ids=$runs" >>"$GITHUB_OUTPUT"
           echo "sha=$sha" >>"$GITHUB_OUTPUT"
-          echo "publishing run $run_id ($sha)"
       - name: Download the artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          RUN_ID: ${{ steps.build.outputs.run_id }}
+          RUN_IDS: ${{ steps.build.outputs.run_ids }}
         run: |
           set -euo pipefail
           mkdir -p dist/release
-          # Every artifact of the run, whatever the job that built it: a platform whose job failed
-          # simply has no artifact, and the rest is published.
-          gh run download "$RUN_ID" --repo "$REPO" --dir dist/release
+          # Every artifact of the runs, whatever the job that built it: a platform whose job failed
+          # or was cancelled simply has no artifact, and the rest is published.
+          for run_id in ${RUN_IDS//,/ }; do
+            gh run download "$run_id" --repo "$REPO" --dir dist/release
+          done
           ls -lh dist/release
       - name: Collect the assets and their checksums
         id: assets
         env:
           SHA: ${{ steps.build.outputs.sha }}
-          INPUT_VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           # The version lives in exactly one place: [workspace.package] version in Cargo.toml,
           # read at the commit the build ran from, so the tag names the built commit.
-          version="$INPUT_VERSION"
+          version="$(gh api "repos/$REPO/contents/Cargo.toml?ref=$SHA" \
+            --jq .content | base64 -d | awk '
+              /^\[/ { p = ($0 == "[workspace.package]"); next }
+              p && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }
+            ')"
           if [ -z "$version" ]; then
-            version="$(gh api "repos/${{ github.repository }}/contents/Cargo.toml?ref=$SHA" \
-              --jq .content | base64 -d | awk '
-                /^\[/ { p = ($0 == "[workspace.package]"); next }
-                p && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }
-              ')"
+            echo "error: could not read the version from Cargo.toml at $SHA" >&2
+            exit 1
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
           cd dist/release
@@ -97,7 +113,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          RUN_ID: ${{ steps.build.outputs.run_id }}
+          RUN_IDS: ${{ steps.build.outputs.run_ids }}
           SHA: ${{ steps.build.outputs.sha }}
           VERSION: ${{ steps.assets.outputs.version }}
         run: |
@@ -107,18 +123,19 @@ jobs:
           cat >../notes.md <<'NOTES'
           LoopCraft $VERSION, built from commit $SHA.
 
-          Windows, macOS and Linux installers, and the web build. These artifacts are **unsigned**:
-          this fork has no access to the Apple Developer ID certificate or the Azure Trusted Signing
-          credentials that the canonical release pipeline requires, so the macOS builds are ad-hoc
-          signed and the Windows installers are not signed at all. macOS will therefore need a
-          right-click to open on a first launch, and Windows SmartScreen may warn.
+          Windows, macOS and Linux installers, the Flatpak bundle and the web build. These
+          artifacts are **unsigned**: this fork has no access to the Apple Developer ID certificate
+          or the Azure Trusted Signing credentials that the canonical release pipeline requires,
+          so the macOS builds are ad-hoc signed and the Windows installers are not signed at all.
+          macOS will therefore need a right-click to open on a first launch, and Windows SmartScreen
+          may warn.
 
           The web build is published to GitHub Pages as well:
           https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
 
-          $RUN_ID
+          Built by $RUN_IDS
           NOTES
-          sed -i "s|\$SHA|$SHA|; s|\$RUN_ID|$RUN_ID|; s|\$VERSION|$VERSION|" ../notes.md
+          sed -i "s|\$SHA|$SHA|; s|\$RUN_IDS|$RUN_IDS|; s|\$VERSION|$VERSION|" ../notes.md
           # An earlier release of the same version is replaced rather than added to: its tag
           # points at the commit of that build, and the assets have to match the tag.
           if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
