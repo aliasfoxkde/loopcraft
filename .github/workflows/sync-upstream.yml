@@ -147,17 +147,33 @@ jobs:
             exit 1
           fi
           echo "the quality gate passed"
-      - name: Move the release branch and dispatch the release
+      - name: Move the release branch, build the release and publish it
         if: steps.merge.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          # The release pipeline runs on its own branch and publishes the release once the build
-          # jobs are done. The canonical pipeline (release.yml) needs the signing secrets of the
-          # canonical organisation, which this fork has no access to, so the fork-local one
-          # (release-fork.yml) builds the same artifacts, unsigned.
+          # The release pipeline runs on its own branch. The canonical pipeline (release.yml) needs
+          # the signing secrets of the canonical organisation, which this fork has no access to, so
+          # the fork-local one (release-fork.yml) builds the same artifacts, unsigned.
           git push origin HEAD:refs/heads/release-unsigned
+          sha="$(git rev-parse HEAD)"
           gh workflow run release-fork.yml --ref release-unsigned
-          echo "release-fork.yml dispatched on $(git rev-parse --short HEAD)"
+          # The build is dispatched explicitly (a push made with the repository token starts no
+          # workflow), so it is waited for here, and the publishing follows it.
+          run_id=""
+          for _ in $(seq 1 30); do
+            run_id="$(gh run list --workflow release-fork.yml --event workflow_dispatch --limit 5 \
+              --json databaseId,headSha --jq "[.[] | select(.headSha == \"$sha\")] | first | .databaseId // empty")"
+            [ -n "$run_id" ] && break
+            sleep 10
+          done
+          if [ -z "$run_id" ]; then
+            echo "error: the release build for $sha did not start" >&2
+            exit 1
+          fi
+          while [ "$(gh run view "$run_id" --json status --jq .status)" != "completed" ]; do sleep 30; done
+          # A platform whose job failed has no artifact; the rest of the release is published.
+          gh workflow run release-publish.yml --ref main -f "run_id=$run_id"
+          echo "release build $run_id finished, and the publishing was dispatched"
       - name: Report
         if: always()
         run: |
