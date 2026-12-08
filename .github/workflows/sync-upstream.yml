@@ -1,0 +1,177 @@
+# Keep this fork in step with the canonical upstream (storytold/loopcraft) and cut a release when
+# upstream bumps the version.
+#
+# Upstream is the source of truth. This fork carries the automation that cannot live upstream: the
+# account that owns it has no write access to storytold/loopcraft. When upstream's version in
+# Cargo.toml moves to a newer one, the upstream commits are merged into this fork's main, the
+# quality gate (ci.yml) has to pass, the release branch is moved to the merged commit, and the
+# release pipeline is dispatched: it builds the installers for every platform and publishes the
+# GitHub Release.
+#
+# A push made with the repository's GITHUB_TOKEN does not start another workflow, so the gate and
+# the release are dispatched explicitly (workflow_dispatch is the documented exception).
+name: Sync upstream
+
+on:
+  schedule:
+    # Daily, a little off the hour so it does not pile onto the other nightly jobs.
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Sync even when upstream did not bump the version"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream, gate it, and release
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      UPSTREAM: https://github.com/storytold/loopcraft.git
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The upstream commits have to be merged, so the history has to be there.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch upstream
+        run: |
+          set -euo pipefail
+          git remote add upstream "$UPSTREAM" 2>/dev/null || git remote set-url upstream "$UPSTREAM"
+          git fetch --no-tags upstream main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Compare the versions
+        id: versions
+        run: |
+          set -euo pipefail
+          # The version lives in exactly one place: [workspace.package] version in Cargo.toml.
+          version_of() {
+            awk '
+              /^\[/ { in_pkg = ($0 == "[workspace.package]"); next }
+              in_pkg && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }
+            ' "$1"
+          }
+          fork="$(version_of Cargo.toml)"
+          git show upstream/main:Cargo.toml >upstream-Cargo.toml
+          upstream="$(version_of upstream-Cargo.toml)"
+          {
+            echo "fork=$fork"
+            echo "upstream=$upstream"
+          } >>"$GITHUB_OUTPUT"
+          newer="$(python3 - "$fork" "$upstream" <<'PY'
+          import sys
+
+          def key(text):
+              release, _, pre = text.partition("-")
+              numbers = [int(p) for p in release.split(".")[:3]]
+              numbers += [0] * (3 - len(numbers))
+              if not pre:
+                  # A release sorts after its own pre-releases.
+                  return (numbers, 1, ())
+              ids = []
+              for part in pre.split("."):
+                  ids.append((0, int(part)) if part.isdigit() else (1, part))
+              return (numbers, 0, tuple(ids))
+
+          fork, upstream = (sys.argv[1], sys.argv[2])
+          print("yes" if key(upstream) > key(fork) else "no")
+          PY
+          )"
+          echo "newer=$newer" >>"$GITHUB_OUTPUT"
+          echo "fork version: $fork, upstream version: $upstream, upstream is newer: $newer"
+      - name: Merge upstream
+        id: merge
+        if: steps.versions.outputs.newer == 'yes' || inputs.force
+        run: |
+          set -euo pipefail
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "upstream/main is already contained in this fork: nothing to merge"
+            echo "changed=false" >>"$GITHUB_OUTPUT"
+          else
+            # A conflict stops here: the merge is aborted and a human resolves it, because
+            # resolving it automatically would ship an unreviewed mix of both trees.
+            if ! git merge --no-edit upstream/main; then
+              git merge --abort || true
+              echo "error: upstream/main conflicts with this fork; the merge was aborted" >&2
+              echo "Resolve it on a branch and push, or rebase this fork on upstream/main." >&2
+              exit 1
+            fi
+            echo "changed=true" >>"$GITHUB_OUTPUT"
+          fi
+      - name: Push the merged main
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git push origin HEAD:main
+          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+      - name: Run the quality gate
+        id: gate
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          # ci.yml also runs on a push to main, but a push made with GITHUB_TOKEN starts no
+          # workflow, so it is dispatched here and waited for.
+          gh workflow run ci.yml --ref main
+          run_id=""
+          for _ in $(seq 1 30); do
+            run_id="$(gh run list --workflow ci.yml --event workflow_dispatch --json databaseId,headSha \
+              --jq "[.[] | select(.headSha == \"$sha\")] | first | .databaseId // empty")"
+            [ -n "$run_id" ] && break
+            sleep 10
+          done
+          if [ -z "$run_id" ]; then
+            echo "error: the ci.yml run for $sha did not start" >&2
+            exit 1
+          fi
+          echo "run_id=$run_id" >>"$GITHUB_OUTPUT"
+          if ! gh run watch "$run_id" --exit-status; then
+            echo "error: the quality gate failed; nothing is released" >&2
+            exit 1
+          fi
+          echo "the quality gate passed"
+      - name: Move the release branch and dispatch the release
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          # The release pipeline runs on the release branch, and it publishes the release itself
+          # (publish: true in release.yml) once every build job is green.
+          git push origin HEAD:refs/heads/release
+          gh workflow run release.yml --ref release
+          echo "release.yml dispatched on $(git rev-parse --short HEAD)"
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "### Sync upstream"
+            echo ""
+            echo "- fork version: \`${{ steps.versions.outputs.fork }}\`"
+            echo "- upstream version: \`${{ steps.versions.outputs.upstream }}\`"
+            echo "- merged upstream: \`${{ steps.merge.outputs.changed == 'true' }}\`"
+            echo "- quality gate: \`${{ steps.gate.outcome }}\`"
+            echo ""
+            if [ "${{ steps.merge.outputs.changed }}" = true ]; then
+              echo "The release pipeline was dispatched on the release branch."
+            elif [ "${{ steps.versions.outputs.newer }}" = yes ]; then
+              echo "Upstream's version is newer, but this fork already contains its commits."
+            else
+              echo "Upstream did not bump the version: nothing to do."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"

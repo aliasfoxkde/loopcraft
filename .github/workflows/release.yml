@@ -30,6 +30,10 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/release.yml@main
     with:
       dry-run: ${{ github.event_name == 'schedule' }}
+      # This fork publishes the release itself once every build job is green (the shared workflow
+      # refuses to publish after a failed, cancelled or skipped build, or when the release would
+      # have fewer assets than the last published one). Upstream publishes by hand instead.
+      publish: true
       app-name: loopcraft
       app-title: LoopCraft
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
