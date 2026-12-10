@@ -98,7 +98,7 @@ jobs:
           set -euo pipefail
           # gh downloads every artifact into a directory named after it. The release holds the
           # files themselves, one flat directory, so they are moved up once they are all there.
-          mkdir -p dist/collected
+          mkdir -p dist/collected dist/release
           # Every artifact of the runs, whatever the job that built it: a platform whose job failed
           # or was cancelled simply has no artifact, and the rest is published.
           for run_id in ${RUN_IDS//,/ }; do
