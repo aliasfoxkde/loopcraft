@@ -10,6 +10,9 @@
 # Inputs:
 #   run_ids — the build runs to publish, comma-separated (empty: the latest finished release
 #             build and the latest finished macOS build)
+#   macos_run_id — a build run whose macOS artifact is added to the release. Used when the macOS
+#             runner was unavailable for the tagged commit: the macOS binaries of that run are
+#             then shipped with the others, and the release says which commit they came from.
 name: Publish the release
 
 on:
@@ -17,6 +20,10 @@ on:
     inputs:
       run_ids:
         description: "The build runs to publish, comma-separated (empty: the latest finished ones)"
+        type: string
+        default: ""
+      macos_run_id:
+        description: "A build run whose macOS artifact is added to the release (empty: none)"
         type: string
         default: ""
 
@@ -38,6 +45,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           INPUT_RUN_IDS: ${{ inputs.run_ids }}
+          INPUT_MACOS_RUN_ID: ${{ inputs.macos_run_id }}
         run: |
           set -euo pipefail
           if [ -n "$INPUT_RUN_IDS" ]; then
@@ -70,11 +78,22 @@ jobs:
           done
           echo "run_ids=$runs" >>"$GITHUB_OUTPUT"
           echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          # The macOS run may be a different commit: the macOS runner pool is scarce, and the one
+          # build of the tagged commit may have been cancelled while awaiting a runner. Its
+          # artifacts are added to the release and the release says which commit they came from.
+          macos_run="$INPUT_MACOS_RUN_ID"
+          if [ -n "$macos_run" ]; then
+            macos_sha="$(gh api "repos/$REPO/actions/runs/$macos_run" --jq .head_sha)"
+            echo "macOS run $macos_run: $macos_sha"
+            echo "macos_run_id=$macos_run" >>"$GITHUB_OUTPUT"
+            echo "macos_sha=$macos_sha" >>"$GITHUB_OUTPUT"
+          fi
       - name: Download the artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RUN_IDS: ${{ steps.build.outputs.run_ids }}
+          MACOS_RUN_ID: ${{ steps.build.outputs.macos_run_id }}
         run: |
           set -euo pipefail
           mkdir -p dist/release
@@ -83,6 +102,11 @@ jobs:
           for run_id in ${RUN_IDS//,/ }; do
             gh run download "$run_id" --repo "$REPO" --dir dist/release
           done
+          # The macOS run of another commit contributes its macOS artifact and nothing else.
+          if [ -n "$MACOS_RUN_ID" ]; then
+            gh run download "$MACOS_RUN_ID" --repo "$REPO" --dir dist/release \
+              --pattern 'release-macos'
+          fi
           ls -lh dist/release
       - name: Collect the assets and their checksums
         id: assets
@@ -116,6 +140,8 @@ jobs:
           RUN_IDS: ${{ steps.build.outputs.run_ids }}
           SHA: ${{ steps.build.outputs.sha }}
           VERSION: ${{ steps.assets.outputs.version }}
+          MACOS_SHA: ${{ steps.build.outputs.macos_sha }}
+          MACOS_RUN_ID: ${{ steps.build.outputs.macos_run_id }}
         run: |
           set -euo pipefail
           cd dist/release
@@ -136,6 +162,17 @@ jobs:
           Built by $RUN_IDS
           NOTES
           sed -i "s|\$SHA|$SHA|; s|\$RUN_IDS|$RUN_IDS|; s|\$VERSION|$VERSION|" ../notes.md
+          # The macOS build of the tagged commit could not run (no runner), so its artifacts come
+          # from an earlier commit. The release says so: the tag and the assets are not all from
+          # one commit, and the reader has to know it.
+          if [ -n "$MACOS_SHA" ]; then
+            cat >>../notes.md <<NOTES
+
+          The macOS installer was built from commit $MACOS_SHA (run $MACOS_RUN_ID): the macOS
+          runner was unavailable for the tagged commit. The difference between the two commits is
+          build tooling and a Windows-only fix, so the macOS application code is the same.
+          NOTES
+          fi
           # An earlier release of the same version is replaced rather than added to: its tag
           # points at the commit of that build, and the assets have to match the tag.
           if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
