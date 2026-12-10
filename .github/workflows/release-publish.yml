@@ -96,21 +96,25 @@ jobs:
           MACOS_RUN_ID: ${{ steps.build.outputs.macos_run_id }}
         run: |
           set -euo pipefail
-          mkdir -p dist/release
+          # gh downloads every artifact into a directory named after it. The release holds the
+          # files themselves, one flat directory, so they are moved up once they are all there.
+          mkdir -p dist/collected
           # Every artifact of the runs, whatever the job that built it: a platform whose job failed
           # or was cancelled simply has no artifact, and the rest is published.
           for run_id in ${RUN_IDS//,/ }; do
-            gh run download "$run_id" --repo "$REPO" --dir dist/release
+            gh run download "$run_id" --repo "$REPO" --dir dist/collected
           done
           # The macOS run of another commit contributes its macOS artifact and nothing else.
           if [ -n "$MACOS_RUN_ID" ]; then
-            gh run download "$MACOS_RUN_ID" --repo "$REPO" --dir dist/release \
+            gh run download "$MACOS_RUN_ID" --repo "$REPO" --dir dist/collected \
               --pattern 'release-macos'
           fi
+          find dist/collected -mindepth 2 -type f -exec mv -t dist/release {} +
           ls -lh dist/release
       - name: Collect the assets and their checksums
         id: assets
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA: ${{ steps.build.outputs.sha }}
           REPO: ${{ github.repository }}
         run: |
