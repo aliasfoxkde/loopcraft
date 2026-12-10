@@ -121,8 +121,8 @@ jobs:
           set -euo pipefail
           # The version lives in exactly one place: [workspace.package] version in Cargo.toml,
           # read at the commit the build ran from, so the tag names the built commit.
-          version="$(gh api "repos/$REPO/contents/Cargo.toml?ref=$SHA" \
-            --jq .content | base64 -d | awk '
+          version="$(gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/$REPO/contents/Cargo.toml?ref=$SHA" | awk '
               /^\[/ { p = ($0 == "[workspace.package]"); next }
               p && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }
             ')"
