@@ -8,6 +8,8 @@
 //! export), and no control channel (browsers can't listen on sockets).
 //!
 //! URL query flag: `?demo` opens the built-in demo song, like `loopcraft --demo`.
+//! A start that fails is retried once on a fresh page (a GPU process that crashed recovers
+//! with the next document); after that the page says why it stopped.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -23,6 +25,12 @@ mod web {
     const CANVAS_ID: &str = "loopcraft_canvas";
     /// The "Loading…" element; removed once the app runs, or turned into the error message.
     const LOADING_ID: &str = "loopcraft_loading";
+    /// How many times the tab tries to start before it gives up and says why. A start that
+    /// failed once often succeeds on a fresh page: a GPU process that crashed recovers with
+    /// the next document, and a canvas left in a bad state starts over.
+    const START_ATTEMPTS: u32 = 2;
+    /// The sessionStorage key counting the starts this tab has tried.
+    const ATTEMPTS_KEY: &str = "loopcraft.startAttempts";
 
     async fn run(document: &web_sys::Document) -> Result<(), String> {
         let canvas = document
@@ -58,10 +66,36 @@ mod web {
                 match result {
                     Ok(()) => loading.remove(),
                     // Text, not HTML: the message may quote anything.
-                    Err(e) => loading.set_text_content(Some(&format!("LoopCraft failed to start: {e}\nA browser with WebGPU or WebGL2 is required."))),
+                    Err(e) => {
+                        log::error!("failed to start: {e}");
+                        if retry_on_fresh_page() {
+                            return; // The page reloads; the loading element goes with it.
+                        }
+                        loading.set_text_content(Some(&format!(
+                            "LoopCraft failed to start: {e}\n\
+                            This browser could not create a WebGPU or WebGL2 surface.\n\
+                            Try reloading the page, turning on hardware acceleration (Chrome: \
+                            Settings ▸ System ▸ \"Use graphics acceleration when available\"), \
+                            restarting the browser, or opening the page in another browser."
+                        )));
+                    }
                 }
             }
         });
+    }
+
+    /// Counts this start in the tab's storage and reloads the page while the tab has not tried
+    /// [`START_ATTEMPTS`] times yet. False when the browser keeps no storage (nothing to count
+    /// with) or the tab has tried enough: then the page says why it stopped.
+    fn retry_on_fresh_page() -> bool {
+        let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) else {
+            return false;
+        };
+        let tried: u32 = storage.get_item(ATTEMPTS_KEY).ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if tried + 1 >= START_ATTEMPTS || storage.set_item(ATTEMPTS_KEY, &(tried + 1).to_string()).is_err() {
+            return false;
+        }
+        web_sys::window().is_some_and(|w| w.location().reload().is_ok())
     }
 }
 
